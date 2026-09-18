@@ -1,4 +1,6 @@
 const STORAGE_KEY = 'link-deck-links-v1';
+const LOGIN_KEY = 'link-deck-last-password-login';
+const REMEMBER_MS = 90 * 24 * 60 * 60 * 1000;
 const TABLE_NAME = 'link_deck_links';
 const config = window.LINK_DECK_CONFIG;
 const db = window.supabase.createClient(config.supabaseUrl, config.supabasePublishableKey);
@@ -9,6 +11,24 @@ const elements = Object.fromEntries([
   'authDialog','authForm','authEmail','authPassword','authMessage','signUpButton','signInButton','signOutButton','userEmail','mobileDataButton'
 ].map(id => [id, document.getElementById(id)]));
 let links = [], currentUser = null, installPrompt = null;
+let signingIn = false;
+
+function rememberedLogin(userId) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LOGIN_KEY) || 'null');
+    return saved?.userId === userId && Number.isFinite(saved.at) && saved.at <= Date.now() && Date.now() - saved.at < REMEMBER_MS;
+  } catch { return false; }
+}
+
+async function checkAccess() {
+  const { data: { session } } = await db.auth.getSession();
+  if (!session || !rememberedLogin(session.user.id)) {
+    showAuth();
+    if (session) await db.auth.signOut();
+    return;
+  }
+  if (!currentUser || currentUser.id !== session.user.id) await startSession(session);
+}
 
 function legacyLinks() {
   try { const value = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); return Array.isArray(value) ? value.filter(x => x?.id && x?.title && x?.url) : []; }
@@ -93,16 +113,35 @@ async function importLinks(file){
   const {error:removeError}=await db.from(TABLE_NAME).delete().eq('user_id',currentUser.id);if(removeError)throw removeError;
   if(incoming.length){const {error}=await db.from(TABLE_NAME).insert(incoming.map(toRow));if(error)throw error;} links=incoming;render();elements.dataMessage.textContent='Backup restored to Supabase.';
 }
-elements.authForm.onsubmit=async e=>{e.preventDefault();elements.authMessage.textContent='';elements.signInButton.disabled=true;const{error}=await db.auth.signInWithPassword({email:elements.authEmail.value.trim(),password:elements.authPassword.value});elements.signInButton.disabled=false;if(error)elements.authMessage.textContent=error.message;};
-elements.signUpButton.onclick=async()=>{if(!elements.authForm.reportValidity())return;elements.authMessage.textContent='';elements.signUpButton.disabled=true;const{data,error}=await db.auth.signUp({email:elements.authEmail.value.trim(),password:elements.authPassword.value});elements.signUpButton.disabled=false;if(error)elements.authMessage.textContent=error.message;else if(!data.session)elements.authMessage.textContent='Check your email to confirm your account, then sign in.';};
-elements.signOutButton.onclick=()=>db.auth.signOut(); elements.addButton.onclick=elements.emptyAddButton.onclick=()=>openEditor();
+elements.authForm.onsubmit=async e=>{
+  e.preventDefault(); elements.authMessage.textContent=''; elements.signInButton.disabled=true; signingIn=true;
+  try {
+    const {data,error}=await db.auth.signInWithPassword({email:elements.authEmail.value.trim(),password:elements.authPassword.value});
+    if(error) elements.authMessage.textContent=error.message;
+    else {localStorage.setItem(LOGIN_KEY,JSON.stringify({userId:data.user.id,at:Date.now()}));elements.authPassword.value='';}
+  } finally {signingIn=false;elements.signInButton.disabled=false;checkAccess();}
+};
+elements.signUpButton.onclick=async()=>{
+  if(!elements.authForm.reportValidity())return;elements.authMessage.textContent='';elements.signUpButton.disabled=true;signingIn=true;
+  try {
+    const{data,error}=await db.auth.signUp({email:elements.authEmail.value.trim(),password:elements.authPassword.value});
+    if(error)elements.authMessage.textContent=error.message;
+    else if(!data.session)elements.authMessage.textContent='Check your email to confirm your account, then sign in.';
+    else {localStorage.setItem(LOGIN_KEY,JSON.stringify({userId:data.user.id,at:Date.now()}));elements.authPassword.value='';}
+  } finally {signingIn=false;elements.signUpButton.disabled=false;checkAccess();}
+};
+elements.signOutButton.onclick=()=>{localStorage.removeItem(LOGIN_KEY);db.auth.signOut();}; elements.addButton.onclick=elements.emptyAddButton.onclick=()=>openEditor();
 elements.authDialog.addEventListener('cancel', event => event.preventDefault());
 elements.cancelButton.onclick=elements.closeDialogButton.onclick=()=>elements.linkDialog.close();
 elements.dataButton.onclick=elements.mobileDataButton.onclick=()=>{elements.dataMessage.textContent='';elements.dataDialog.showModal();}; elements.closeDataButton.onclick=()=>elements.dataDialog.close(); elements.exportButton.onclick=exportLinks;
 elements.importInput.onchange=async()=>{try{if(elements.importInput.files[0])await importLinks(elements.importInput.files[0]);}catch(error){elements.dataMessage.textContent=error.message;}finally{elements.importInput.value='';}};
 [elements.searchInput,elements.categoryFilter,elements.favoritesOnly].forEach(x=>x.addEventListener('input',render));
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installPrompt=e;elements.installButton.hidden=false;}); elements.installButton.onclick=async()=>{if(installPrompt)await installPrompt.prompt();installPrompt=null;elements.installButton.hidden=true;};
-db.auth.onAuthStateChange((event,session)=>setTimeout(()=>{if(session&&(!currentUser||currentUser.id!==session.user.id))startSession(session);else if(!session)showAuth();},0));
+db.auth.onAuthStateChange(event=>{
+  if(['INITIAL_SESSION','SIGNED_IN','SIGNED_OUT'].includes(event))setTimeout(()=>{if(!signingIn)checkAccess();},0);
+});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')checkAccess();});
+setInterval(checkAccess,60*60*1000);
 if ('serviceWorker' in navigator) {
   let reloadingForUpdate = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
