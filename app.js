@@ -25,12 +25,36 @@ function rememberedLogin(userId) {
   });
 }
 
+let accessCheck = 0;
 async function checkAccess() {
   if (signingIn) return;
-  const { data: { session } } = await db.auth.getSession();
-  if (signingIn) return;
-  if (!session || !rememberedLogin(session.user.id)) {
+  const check = ++accessCheck;
+  const { data: { session }, error } = await db.auth.getSession();
+  if (signingIn || check !== accessCheck) return;
+  let remembered = session && rememberedLogin(session.user.id);
+  if (session && !remembered) {
+    // Recover the original password date, never the token refresh date.
+    try {
+      const { data } = await db.auth.getClaims(session.access_token);
+      if (signingIn || check !== accessCheck) return;
+      const claims = data?.claims;
+      const now = Date.now();
+      const password = claims?.sub === session.user.id && claims.amr?.find(entry =>
+        entry.method === 'password' && Number.isFinite(entry.timestamp) &&
+        entry.timestamp * 1000 <= now && now - entry.timestamp * 1000 < REMEMBER_MS);
+      if (password) {
+        remembered = true;
+        localStorage.setItem(LOGIN_KEY, JSON.stringify({ userId: session.user.id, at: password.timestamp * 1000 }));
+      }
+    } catch { /* Keep the password prompt if verification fails. */ }
+  }
+  if (signingIn || check !== accessCheck) return;
+  if (!remembered) {
     showAuth();
+    elements.authDialog.querySelector('h2 + p').textContent = error
+      ? 'Could not restore your session. Check your connection and reload.'
+      : session ? 'Please sign in again to renew your 90-day login.'
+      : 'No active session was found in this browser. Sign in to remember this device for up to 90 days.';
     return;
   }
   if (!currentUser || currentUser.id !== session.user.id) await startSession(session);
