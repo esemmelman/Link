@@ -14,17 +14,23 @@ let links = [], currentUser = null, installPrompt = null;
 let signingIn = false;
 
 function rememberedLogin(userId) {
-  try {
-    const saved = JSON.parse(localStorage.getItem(LOGIN_KEY) || 'null');
-    return saved?.userId === userId && Number.isFinite(saved.at) && saved.at <= Date.now() && Date.now() - saved.at < REMEMBER_MS;
-  } catch { return false; }
+  // Both apps share the same Supabase session on GitHub Pages.
+  const now = Date.now();
+  return [LOGIN_KEY, 'fullpage-last-password-login'].some(key => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(key));
+      return saved?.userId === userId && Number.isFinite(saved.at) &&
+        saved.at <= now && now - saved.at < REMEMBER_MS;
+    } catch { return false; }
+  });
 }
 
 async function checkAccess() {
+  if (signingIn) return;
   const { data: { session } } = await db.auth.getSession();
+  if (signingIn) return;
   if (!session || !rememberedLogin(session.user.id)) {
     showAuth();
-    if (session) await db.auth.signOut();
     return;
   }
   if (!currentUser || currentUser.id !== session.user.id) await startSession(session);
@@ -130,7 +136,7 @@ elements.signUpButton.onclick=async()=>{
     else {localStorage.setItem(LOGIN_KEY,JSON.stringify({userId:data.user.id,at:Date.now()}));elements.authPassword.value='';}
   } finally {signingIn=false;elements.signUpButton.disabled=false;checkAccess();}
 };
-elements.signOutButton.onclick=()=>{localStorage.removeItem(LOGIN_KEY);db.auth.signOut();}; elements.addButton.onclick=elements.emptyAddButton.onclick=()=>openEditor();
+elements.signOutButton.onclick=()=>{localStorage.removeItem(LOGIN_KEY);localStorage.removeItem('fullpage-last-password-login');db.auth.signOut();}; elements.addButton.onclick=elements.emptyAddButton.onclick=()=>openEditor();
 elements.authDialog.addEventListener('cancel', event => event.preventDefault());
 elements.cancelButton.onclick=elements.closeDialogButton.onclick=()=>elements.linkDialog.close();
 elements.dataButton.onclick=elements.mobileDataButton.onclick=()=>{elements.dataMessage.textContent='';elements.dataDialog.showModal();}; elements.closeDataButton.onclick=()=>elements.dataDialog.close(); elements.exportButton.onclick=exportLinks;
@@ -139,6 +145,9 @@ elements.importInput.onchange=async()=>{try{if(elements.importInput.files[0])awa
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installPrompt=e;elements.installButton.hidden=false;}); elements.installButton.onclick=async()=>{if(installPrompt)await installPrompt.prompt();installPrompt=null;elements.installButton.hidden=true;};
 db.auth.onAuthStateChange(event=>{
   if(['INITIAL_SESSION','SIGNED_IN','SIGNED_OUT'].includes(event))setTimeout(()=>{if(!signingIn)checkAccess();},0);
+});
+window.addEventListener('storage', event => {
+  if (event.key === LOGIN_KEY || event.key === 'fullpage-last-password-login') checkAccess();
 });
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')checkAccess();});
 setInterval(checkAccess,60*60*1000);
